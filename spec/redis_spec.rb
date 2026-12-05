@@ -89,10 +89,10 @@ describe NetworkResiliency::Adapter::Redis do
         expect { redis.ping }.to raise_error(Redis::CannotConnectError)
       end
 
-      it "logs the underlying error" do
+      it "observes each of redis's connect attempts" do
         is_expected.to have_received(:record).with(
-          include(action: :connect, error: Errno::ETIMEDOUT),
-        )
+          include(action: :connect, error: Errno::ETIMEDOUT, attempts: 1),
+        ).twice
       end
     end
 
@@ -262,16 +262,20 @@ describe NetworkResiliency::Adapter::Redis do
         end
       end
 
-      it "owns retries, so redis-client does not retry" do
-        expect { redis.ping }.to raise_error(Redis::TimeoutError)
+      it "leaves the retry to redis" do
+        expect(redis.ping).to eq "PONG"
       end
 
-      context "when NetworkResiliency is disabled" do
-        before { NetworkResiliency.disable! }
+      it "counts redis's retry as an attempt" do
+        is_expected.to have_received(:record).with(
+          include(action: :request, error: nil, attempts: 2),
+        )
+      end
 
-        it "leaves redis-client's retry in place" do
-          expect(redis.ping).to eq "PONG"
-        end
+      context "when redis is configured not to retry" do
+        let(:redis) { Redis.new(host:, reconnect_attempts: 0) }
+
+        it { expect { redis.ping }.to raise_error(Redis::TimeoutError) }
       end
     end
 
@@ -296,6 +300,22 @@ describe NetworkResiliency::Adapter::Redis do
           ping
 
           expect(attempts).to eq timeouts
+        end
+
+        context "when redis would retry more times" do
+          let(:redis) { Redis.new(host:, reconnect_attempts: 3) }
+
+          it "tries as many times, with the most lenient timeout" do
+            attempts = []
+            allow_any_instance_of(RedisClient::RubyConnection).to receive(:call) do
+              attempts << client.read_timeout
+              raise RedisClient::ReadTimeoutError
+            end
+
+            ping
+
+            expect(attempts).to eq [ 0.5, 2, 2, 2 ]
+          end
         end
 
         it "restores the original timeout" do
@@ -335,7 +355,7 @@ describe NetworkResiliency::Adapter::Redis do
           redis.eval("return 'PING'") rescue Redis::TimeoutError
         end
 
-        it "does not retry, using the most lenient timeout" do
+        it "leaves retries to redis, using the most lenient timeout" do
           attempts = []
           allow_any_instance_of(RedisClient::RubyConnection).to receive(:call) do
             attempts << client.read_timeout
@@ -344,7 +364,19 @@ describe NetworkResiliency::Adapter::Redis do
 
           command
 
-          expect(attempts).to eq [ timeouts.last ]
+          expect(attempts).to eq [ timeouts.last ] * 2
+        end
+
+        context "when its connect fails" do
+          before do
+            allow(Socket).to receive(:tcp).and_raise(Errno::ETIMEDOUT)
+          end
+
+          it "runs the connect retries once, without redis rerunning them" do
+            expect(RedisClient::RubyConnection).to receive(:new).twice.and_call_original
+
+            command rescue Redis::CannotConnectError
+          end
         end
       end
 
