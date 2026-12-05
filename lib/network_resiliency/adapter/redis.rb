@@ -8,7 +8,7 @@ module NetworkResiliency
       def patch(instance = nil)
         return if patched?(instance)
 
-        ::RedisClient::Config::Common.prepend(NoReconnect)
+        ::RedisClient::Config::Common.prepend(ReconnectTracking)
 
         if instance
           unless instance.is_a?(::Redis)
@@ -55,14 +55,18 @@ module NetworkResiliency
         "smismember",
       ].freeze
 
-      RETRY_GUARD = :network_resiliency_redis_no_reconnect
+      # redis-client's reconnect retries during one command on one client
+      Reconnects = Struct.new(:config, :count, :suppress)
+      RECONNECTS = :network_resiliency_redis_reconnects
 
       # redis-client's only gate on its own reconnect retry
-      module NoReconnect
+      module ReconnectTracking
         def retry_connecting?(...)
-          return false if Thread.current[RETRY_GUARD].equal?(self)
+          reconnects = Thread.current[RECONNECTS]
+          return super unless reconnects&.config.equal?(self)
+          return false if reconnects.suppress
 
-          super
+          super.tap { |retrying| reconnects.count += 1 if retrying }
         end
       end
 
@@ -86,6 +90,15 @@ module NetworkResiliency
             timeouts = timeouts.last(1)
           end
 
+          # with a single timeout, leave retries to redis and observe them
+          owns_retries = timeouts.size > 1
+
+          if owns_retries
+            # try at least as many times as redis would have
+            timeouts.fill(timeouts.last, timeouts.size...native_attempts)
+            reconnects&.suppress = true if action == :request
+          end
+
           attempts = 0
           ts = -NetworkResiliency.timestamp
 
@@ -105,10 +118,16 @@ module NetworkResiliency
 
             retry if timeouts.size > 0
 
+            # otherwise redis reruns the command, and with it this connect loop
+            reconnects&.suppress = true if owns_retries
+
             raise
           ensure
             ts += NetworkResiliency.timestamp
             public_send("#{timeout_key}=", original_timeout)
+
+            # redis's own retries happen within the request
+            attempts += reconnects.count if action == :request && reconnects
 
             NetworkResiliency.record(
               adapter: :redis,
@@ -122,13 +141,24 @@ module NetworkResiliency
           end
         end
 
-        # redis-client's own reconnect retry would stack on top of ours
-        def without_reconnect
-          previous = Thread.current[RETRY_GUARD]
-          Thread.current[RETRY_GUARD] = config
+        def track_reconnects
+          previous = Thread.current[RECONNECTS]
+          Thread.current[RECONNECTS] = Reconnects.new(config, 0, false)
           yield
         ensure
-          Thread.current[RETRY_GUARD] = previous
+          Thread.current[RECONNECTS] = previous
+        end
+
+        def reconnects
+          scope = Thread.current[RECONNECTS]
+          scope if scope&.config.equal?(config)
+        end
+
+        # Config exposes reconnect_attempts only through #retriable?
+        def native_attempts
+          retries = 0
+          retries += 1 while config.retriable?(retries)
+          retries + 1
         end
 
         def idempotent?(command)
@@ -158,7 +188,7 @@ module NetworkResiliency
 
           idempotent = idempotent?(command_key)
 
-          without_reconnect do
+          track_reconnects do
             with_resilience(:request, destination, idempotent) { super }
           end
         end
