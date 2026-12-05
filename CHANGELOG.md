@@ -3,6 +3,7 @@
 - Redis adapter supports redis 5+ (built on redis-client) and drops redis 4. Upgrade the redis gem before upgrading this gem.
 - Redis retries come from one layer per command. In observe mode, and for non-idempotent commands, redis retries per its `reconnect_attempts` and this gem records them. In resilient mode with dynamic timeouts, this gem retries instead, at least as many times as `reconnect_attempts` would.
 - Redis request `attempts` include redis's own retries.
+- Faraday adapter supports faraday 2.
 
 ###  v0.8.2  (2024-03-13)
 - revert ddog sampling
